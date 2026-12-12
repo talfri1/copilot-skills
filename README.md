@@ -17,6 +17,7 @@ Built on the open [Agent Skills](https://agentskills.io) (`SKILL.md`) format.
 | [`prompt-audit`](./skills/prompt-audit/SKILL.md) | `/prompt-audit [path]` | Audits Copilot instructions, skills, prompts, and agents for dated prompting patterns, stale repo paths/commands, cross-file contradictions, and `applyTo` glob issues. Adapted from Anthropic's [`prompt-audit.md`](https://github.com/anthropics/skills/blob/main/skills/claude-api/shared/prompt-audit.md). |
 | [`copilot-doctor`](./skills/copilot-doctor/SKILL.md) | `/copilot-doctor` | Full workspace setup & AI-Credit checkup: inventories all Copilot surfaces, measures always-on token footprint, validates frontmatter/globs/hooks JSON, and flags legacy `.prompt.md` files or expensive subagent model pins. |
 | [`hooks-setup`](./skills/hooks-setup/SKILL.md) | `/hooks-setup` | Scans instruction files for deterministic guardrails (blocking `.env` edits, stopping destructive commands, auto-formatting) and proposes enforceable GitHub Copilot Agent Hooks under `.github/hooks/`. |
+| [`control-session`](./skills/control-session/SKILL.md) | `/control-session` | FirstMate-style single Control Session for VS Code Copilot Chat: stays strictly read-only via a `preToolUse` hook, dispatches parallel `Ship Worker` (isolated git worktree) and `Scout Worker` (read-only) subagents, and tracks restart-proof disk state with a zero-token watcher. |
 
 ## Install
 
@@ -36,14 +37,14 @@ mkdir -p .github/skills/prompt-audit
 curl -fsSL https://raw.githubusercontent.com/talfri1/copilot-skills/main/skills/prompt-audit/SKILL.md \
   -o .github/skills/prompt-audit/SKILL.md
 ```
-Then invoke `/prompt-audit`, `/copilot-doctor`, or `/hooks-setup` in Copilot Chat or Copilot CLI.
+Then invoke `/prompt-audit`, `/copilot-doctor`, `/hooks-setup`, or `/control-session` in Copilot Chat or Copilot CLI.
 
 ### Option 3: Legacy VS Code Local harness (`.prompt.md`)
 If your team still uses `.github/prompts/*.prompt.md`, copy the desired `SKILL.md` into `.github/prompts/<name>.prompt.md` and replace `disable-model-invocation: true` with `agent: agent`.
 
 ## Validation & Evals
 
-- **CI Validation:** Every push and PR runs `python3 scripts/validate-skills.py` to check YAML frontmatter, naming conventions, description token budgets, and prompt wrapper links.
+- **CI Validation:** Every push and PR runs `python3 scripts/validate-skills.py` to check YAML frontmatter, naming conventions, description token budgets, and prompt wrapper links, plus `python3 -m unittest discover -s tests` for bundled scripts.
 - **Behavioral Evals:** See [`evals/`](./evals/README.md) for a planted-issue fixture repo (`evals/fixtures/messy-repo/`) and precision/recall rubrics (`evals/cases/*.json`) you can run on-demand across Claude, GPT, and Gemini in Copilot.
 
 ## Repository Layout
@@ -53,7 +54,12 @@ copilot-skills/
 ├── skills/
 │   ├── prompt-audit/SKILL.md
 │   ├── copilot-doctor/SKILL.md
-│   └── hooks-setup/SKILL.md
+│   ├── hooks-setup/SKILL.md
+│   └── control-session/
+│       ├── SKILL.md
+│       ├── assets/agents/        # Control Session, Ship Worker, Scout Worker
+│       ├── assets/hooks/         # Optional workspace sessionStart hook
+│       └── scripts/              # control-session.py + guard-controller.py
 ├── .github/
 │   ├── prompts/                  # Local-harness wrappers
 │   └── workflows/validate.yml    # Deterministic CI checks
@@ -61,6 +67,8 @@ copilot-skills/
 │   ├── fixtures/messy-repo/      # Planted-issue test repo
 │   ├── cases/                    # Precision & recall rubrics
 │   └── README.md
+├── tests/
+│   └── test_control_session.py
 ├── scripts/
 │   └── validate-skills.py
 └── README.md
