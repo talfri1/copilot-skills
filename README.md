@@ -41,6 +41,11 @@ Then invoke `/prompt-audit`, `/copilot-doctor`, or `/hooks-setup` in Copilot Cha
 ### Option 3: Legacy VS Code Local harness (`.prompt.md`)
 If your team still uses `.github/prompts/*.prompt.md`, copy the desired `SKILL.md` into `.github/prompts/<name>.prompt.md` and replace `disable-model-invocation: true` with `agent: agent`.
 
+## Validation & Evals
+
+- **CI Validation:** Every push and PR runs `python3 scripts/validate-skills.py` to check YAML frontmatter, naming conventions, description token budgets, and prompt wrapper links.
+- **Behavioral Evals:** See [`evals/`](./evals/README.md) for a planted-issue fixture repo (`evals/fixtures/messy-repo/`) and precision/recall rubrics (`evals/cases/*.json`) you can run on-demand across Claude, GPT, and Gemini in Copilot.
+
 ## Repository Layout
 
 ```text
@@ -50,7 +55,14 @@ copilot-skills/
 │   ├── copilot-doctor/SKILL.md
 │   └── hooks-setup/SKILL.md
 ├── .github/
-│   └── prompts/                  # Local-harness wrappers
+│   ├── prompts/                  # Local-harness wrappers
+│   └── workflows/validate.yml    # Deterministic CI checks
+├── evals/
+│   ├── fixtures/messy-repo/      # Planted-issue test repo
+│   ├── cases/                    # Precision & recall rubrics
+│   └── README.md
+├── scripts/
+│   └── validate-skills.py
 └── README.md
 ```
 
