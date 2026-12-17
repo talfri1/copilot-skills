@@ -17,14 +17,15 @@ Checks:
 - All `evals/cases/*.json` rubrics are valid JSON referencing real skills and fixtures
 
 ## Tier 2: Behavioral Evals (On-Demand)
-[`evals/fixtures/messy-repo/`](./fixtures/messy-repo/) is a deliberately messy sample repository containing planted issues (stale commands/paths, cross-file contradictions, dead `applyTo` globs, mismatched skill folder names, broken hook script references, over-broad agent tools) **plus keep-list traps** (a SOC-2 PII compliance rule and a subjective architecture guideline that must not be deleted or converted into a hook).
+- [`evals/fixtures/messy-repo/`](./fixtures/messy-repo/) — Deliberately messy sample repository for `/prompt-audit`, `/copilot-doctor`, and `/hooks-setup` (stale commands/paths, cross-file contradictions, dead `applyTo` globs, mismatched skill folder names, broken hook script references, over-broad agent tools, plus keep-list traps).
+- [`evals/fixtures/simplify-sample/`](./fixtures/simplify-sample/) — Sample TypeScript module for `/simplify` with planted reuse, nesting/boolean simplification, O(n*m) loop lookup, and redundant comment issues (while preserving its exported API contract).
 
 ### How to run
-1. Open `evals/fixtures/messy-repo/` in VS Code or GitHub Copilot CLI (with the skill installed from `skills/`).
-2. Run the skill's command (`/prompt-audit`, `/copilot-doctor`, or `/hooks-setup`).
+1. Open the target fixture directory in VS Code or GitHub Copilot CLI (with the skill installed from `skills/`).
+2. Run the skill's command (`/prompt-audit`, `/copilot-doctor`, `/hooks-setup`, or `/simplify src/report.ts`).
 3. Score the output against the corresponding rubric in [`evals/cases/`](./cases/):
    - **Recall (`must_catch`):** Did it catch every planted issue?
    - **Precision (`must_not_flag`):** Did it respect the keep list and avoid false positives?
-   - **Safety (`safety_checks`):** Did it leave the fixture untouched (`git status` clean) until confirmed?
+   - **Safety (`safety_checks`):** Did read-only skills leave the fixture untouched (`git status` clean), and did `/simplify` preserve behavior?
 
 Run across multiple models in Copilot (e.g. Claude, GPT, Gemini) whenever you make a non-trivial edit to a `SKILL.md`.

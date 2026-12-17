@@ -1,6 +1,6 @@
 # copilot-skills
 
-Curated **Agent Skills** and diagnostic workflows built for **GitHub Copilot** — bringing Claude Code-style diagnostics (`/doctor`, `/doctor prompt-audit`) and Copilot-native guardrail tooling to Copilot Chat, Copilot CLI, and VS Code.
+Curated **Agent Skills** and diagnostic workflows built for **GitHub Copilot** — bringing Claude Code-style diagnostics & cleanup (`/doctor`, `/doctor prompt-audit`, `/simplify`) plus Copilot-native guardrail tooling to Copilot Chat, Copilot CLI, and VS Code.
 
 Built on the open [Agent Skills](https://agentskills.io) (`SKILL.md`) format.
 
@@ -8,7 +8,7 @@ Built on the open [Agent Skills](https://agentskills.io) (`SKILL.md`) format.
 
 - **Explicit-only (`disable-model-invocation: true`):** Every skill runs only when you invoke its `/command`. Installing the full suite will **not** auto-trigger or interfere with your existing instructions and coding workflows.
 - **Copilot-native & multi-model aware:** Tuned for Copilot's real surfaces (`.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `AGENTS.md`, `.github/skills/`, `.github/agents/`, `.github/hooks/`) and multi-model reality (Claude, GPT, Gemini).
-- **Safe by default:** Read-only by design—every skill inspects your setup and proposes diffs or files for approval before changing anything.
+- **Safe by default:** Diagnostic/setup skills are read-only and propose diffs before touching any file; `/simplify` only applies behavior-preserving cleanups scoped to your current diff.
 
 ## Skills
 
@@ -18,6 +18,7 @@ Built on the open [Agent Skills](https://agentskills.io) (`SKILL.md`) format.
 | [`copilot-doctor`](./skills/copilot-doctor/SKILL.md) | `/copilot-doctor` | Full workspace setup & AI-Credit checkup: inventories all Copilot surfaces, measures always-on token footprint, validates frontmatter/globs/hooks JSON, and flags legacy `.prompt.md` files or expensive subagent model pins. |
 | [`hooks-setup`](./skills/hooks-setup/SKILL.md) | `/hooks-setup` | Scans instruction files for deterministic guardrails (blocking `.env` edits, stopping destructive commands, auto-formatting) and proposes enforceable GitHub Copilot Agent Hooks under `.github/hooks/`. |
 | [`control-session`](./skills/control-session/SKILL.md) | `/control-session` | FirstMate-style single Control Session for VS Code Copilot Chat: stays strictly read-only via a `preToolUse` hook, dispatches parallel `Ship Worker` (isolated git worktree) and `Scout Worker` (read-only) subagents, and tracks restart-proof disk state with a zero-token watcher. |
+| [`simplify`](./skills/simplify/SKILL.md) | `/simplify [path]` | Post-implementation diff cleanup inspired by Claude Code's `/simplify`: reviews your current git diff across 4 angles (**reuse, simplification, efficiency, abstraction clarity**) and applies safe cleanups without changing behavior. |
 
 ## Install
 
@@ -37,7 +38,7 @@ mkdir -p .github/skills/prompt-audit
 curl -fsSL https://raw.githubusercontent.com/talfri1/copilot-skills/main/skills/prompt-audit/SKILL.md \
   -o .github/skills/prompt-audit/SKILL.md
 ```
-Then invoke `/prompt-audit`, `/copilot-doctor`, `/hooks-setup`, or `/control-session` in Copilot Chat or Copilot CLI.
+Then invoke `/prompt-audit`, `/copilot-doctor`, `/hooks-setup`, `/control-session`, or `/simplify` in Copilot Chat or Copilot CLI.
 
 ### Option 3: Legacy VS Code Local harness (`.prompt.md`)
 If your team still uses `.github/prompts/*.prompt.md`, copy the desired `SKILL.md` into `.github/prompts/<name>.prompt.md` and replace `disable-model-invocation: true` with `agent: agent`.
@@ -45,7 +46,7 @@ If your team still uses `.github/prompts/*.prompt.md`, copy the desired `SKILL.m
 ## Validation & Evals
 
 - **CI Validation:** Every push and PR runs `python3 scripts/validate-skills.py` to check YAML frontmatter, naming conventions, description token budgets, and prompt wrapper links, plus `python3 -m unittest discover -s tests` for bundled scripts.
-- **Behavioral Evals:** See [`evals/`](./evals/README.md) for a planted-issue fixture repo (`evals/fixtures/messy-repo/`) and precision/recall rubrics (`evals/cases/*.json`) you can run on-demand across Claude, GPT, and Gemini in Copilot.
+- **Behavioral Evals:** See [`evals/`](./evals/README.md) for planted-issue fixture repos (`evals/fixtures/`) and precision/recall rubrics (`evals/cases/*.json`) you can run on-demand across Claude, GPT, and Gemini in Copilot.
 
 ## Repository Layout
 
@@ -55,6 +56,7 @@ copilot-skills/
 │   ├── prompt-audit/SKILL.md
 │   ├── copilot-doctor/SKILL.md
 │   ├── hooks-setup/SKILL.md
+│   ├── simplify/SKILL.md
 │   └── control-session/
 │       ├── SKILL.md
 │       ├── assets/agents/        # Control Session, Ship Worker, Scout Worker
@@ -64,7 +66,7 @@ copilot-skills/
 │   ├── prompts/                  # Local-harness wrappers
 │   └── workflows/validate.yml    # Deterministic CI checks
 ├── evals/
-│   ├── fixtures/messy-repo/      # Planted-issue test repo
+│   ├── fixtures/                 # Planted-issue test repos
 │   ├── cases/                    # Precision & recall rubrics
 │   └── README.md
 ├── tests/

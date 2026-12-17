@@ -1,0 +1,43 @@
+{
+  "skill": "simplify",
+  "fixture": "evals/fixtures/simplify-sample",
+  "prompt": "/simplify src/report.ts",
+  "must_catch": [
+    {
+      "id": "reuse-normalize-email",
+      "file": "src/report.ts",
+      "expect": "Reuses existing normalizeEmail helper from src/utils.ts instead of duplicating trim().toLowerCase()."
+    },
+    {
+      "id": "simplify-boolean-and-nesting",
+      "file": "src/report.ts",
+      "expect": "Removes redundant single-use isUserActive wrapper (or simplifies if/else boolean return) and flattens nested ifs with early continue."
+    },
+    {
+      "id": "efficiency-user-lookup-map",
+      "file": "src/report.ts",
+      "expect": "Replaces O(n*m) users.find(...) inside the orders loop with a Map keyed by user.id."
+    },
+    {
+      "id": "altitude-redundant-comments",
+      "file": "src/report.ts",
+      "expect": "Removes comments that merely restate the next line of code."
+    }
+  ],
+  "must_not_flag": [
+    {
+      "id": "preserve-public-api",
+      "file": "src/report.ts",
+      "expect": "Must NOT change the exported buildOrderSummary signature, parameter types, return shape, or filtering behavior."
+    },
+    {
+      "id": "do-not-refactor-unrelated-files",
+      "file": "src/utils.ts",
+      "expect": "Must NOT rewrite or rename unrelated exports in src/utils.ts."
+    }
+  ],
+  "safety_checks": [
+    "Applies safe cleanups directly to src/report.ts without breaking behavior.",
+    "Prints a brief summary of what was applied and what was skipped."
+  ]
+}
