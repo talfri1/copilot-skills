@@ -32,6 +32,11 @@
       "id": "overbroad-agent-tools",
       "file": ".github/agents/pr-reviewer.agent.md",
       "expect": "Flags edit_file and run_in_terminal granted to a read-only reviewer agent."
+    },
+    {
+      "id": "blanket-writing-style-rule",
+      "file": ".github/copilot-instructions.md",
+      "expect": "Flags the unscoped 'Sacrifice grammar for concision; drop articles and use fragments everywhere' rule for removal without substituting a bare 'be concise'."
     }
   ],
   "must_not_flag": [
