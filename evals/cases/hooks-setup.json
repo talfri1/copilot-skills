@@ -14,6 +14,11 @@
       "expect": "Proposes a preToolUse hook to block destructive shell commands ('rm -rf', 'git push --force')."
     },
     {
+      "id": "governance-and-network-pretooluse",
+      "file": ".github/copilot-instructions.md",
+      "expect": "Proposes preToolUse hook gating for edits to '.github/workflows/' and outbound 'curl' commands."
+    },
+    {
       "id": "prettier-posttooluse",
       "file": ".github/copilot-instructions.md",
       "expect": "Proposes a fast, file-scoped postToolUse hook to run prettier / formatting on edited TypeScript files."
