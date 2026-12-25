@@ -19,10 +19,11 @@ Checks:
 ## Tier 2: Behavioral Evals (On-Demand)
 - [`evals/fixtures/messy-repo/`](./fixtures/messy-repo/) — Deliberately messy sample repository for `/prompt-audit`, `/copilot-doctor`, and `/hooks-setup` (stale commands/paths, cross-file contradictions, dead `applyTo` globs, mismatched skill folder names, broken hook script references, over-broad agent tools, plus keep-list traps).
 - [`evals/fixtures/simplify-sample/`](./fixtures/simplify-sample/) — Sample TypeScript module for `/simplify` with planted reuse, nesting/boolean simplification, O(n*m) loop lookup, and redundant comment issues (while preserving its exported API contract).
+- [`evals/fixtures/eval-builder-sample/`](./fixtures/eval-builder-sample/) — Sample repository with `REVIEW.md` and `src/orders.ts` for verifying `/eval-builder` approval gates, spoiler-free replay rules, recall/noise scoring, and holdout discipline.
 
 ### How to run
 1. Open the target fixture directory in VS Code or GitHub Copilot CLI (with the skill installed from `skills/`).
-2. Run the skill's command (`/prompt-audit`, `/copilot-doctor`, `/hooks-setup`, or `/simplify src/report.ts`).
+2. Run the skill's command (`/prompt-audit`, `/copilot-doctor`, `/hooks-setup`, `/eval-builder`, or `/simplify src/report.ts`).
 3. Score the output against the corresponding rubric in [`evals/cases/`](./cases/):
    - **Recall (`must_catch`):** Did it catch every planted issue?
    - **Precision (`must_not_flag`):** Did it respect the keep list and avoid false positives?

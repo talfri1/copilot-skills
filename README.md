@@ -1,14 +1,14 @@
 # copilot-skills
 
-Curated **Agent Skills** and diagnostic workflows built for **GitHub Copilot** — bringing Claude Code-style diagnostics & cleanup (`/doctor`, `/doctor prompt-audit`, `/simplify`) plus Copilot-native guardrail tooling to Copilot Chat, Copilot CLI, and VS Code.
+Curated **Agent Skills** and diagnostic workflows built for **GitHub Copilot** — bringing Claude Code-style diagnostics, review evals & cleanup (`/doctor`, `/doctor prompt-audit`, `/eval-builder`, `/simplify`) plus Copilot-native guardrail tooling to Copilot Chat, Copilot CLI, and VS Code.
 
 Built on the open [Agent Skills](https://agentskills.io) (`SKILL.md`) format.
 
 ## Design Philosophy
 
 - **Explicit-only (`disable-model-invocation: true`):** Every skill runs only when you invoke its `/command`. Installing the full suite will **not** auto-trigger or interfere with your existing instructions and coding workflows.
-- **Copilot-native & multi-model aware:** Tuned for Copilot's real surfaces (`.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `AGENTS.md`, `.github/skills/`, `.github/agents/`, `.github/hooks/`) and multi-model reality (Claude, GPT, Gemini).
-- **Safe by default:** Diagnostic/setup skills are read-only and propose diffs before touching any file; `/simplify` only applies behavior-preserving cleanups scoped to your current diff.
+- **Copilot-native & multi-model aware:** Tuned for Copilot's real surfaces (`.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `REVIEW.md`, `AGENTS.md`, `.github/skills/`, `.github/agents/`, `.github/hooks/`) and multi-model reality (Claude, GPT, Gemini).
+- **Safe by default:** Diagnostic/setup/eval skills never write repo files or run multi-trial eval batches without explicit approval; `/simplify` only applies behavior-preserving cleanups scoped to your current diff.
 
 ## Skills
 
@@ -18,6 +18,7 @@ Built on the open [Agent Skills](https://agentskills.io) (`SKILL.md`) format.
 | [`copilot-doctor`](./skills/copilot-doctor/SKILL.md) | `/copilot-doctor` | Full workspace setup & AI-Credit checkup: inventories all Copilot surfaces, measures always-on token footprint, validates frontmatter/globs/hooks JSON, and flags legacy `.prompt.md` files or expensive subagent model pins. |
 | [`hooks-setup`](./skills/hooks-setup/SKILL.md) | `/hooks-setup` | Scans instruction files for deterministic guardrails (blocking `.env` edits, stopping destructive commands, auto-formatting) and proposes enforceable GitHub Copilot Agent Hooks under `.github/hooks/`. |
 | [`control-session`](./skills/control-session/SKILL.md) | `/control-session` | FirstMate-style single Control Session for VS Code Copilot Chat: stays strictly read-only via a `preToolUse` hook, dispatches parallel `Ship Worker` (isolated git worktree) and `Scout Worker` (read-only) subagents, and tracks restart-proof disk state with a zero-token watcher. |
+| [`eval-builder`](./skills/eval-builder/SKILL.md) | `/eval-builder [classifier <name>]` | Code review eval harness adapted from Anthropic's [`/eval-builder`](https://code.claude.com/docs/en/eval-builder): mines git history for past bug-introducing PRs + similar healthy PRs, replays spoiler-free reviews across 3 trials to measure majority-vote **Recall** and **Noise**, seals a 1/3 holdout split at 20+ bug PRs, and statistically tests `REVIEW.md` / Copilot review instruction rules before merge. |
 | [`simplify`](./skills/simplify/SKILL.md) | `/simplify [path]` | Post-implementation diff cleanup inspired by Claude Code's `/simplify`: reviews your current git diff across 4 angles (**reuse, simplification, efficiency, abstraction clarity**) and applies safe cleanups without changing behavior. |
 
 ## Install
@@ -38,7 +39,7 @@ mkdir -p .github/skills/prompt-audit
 curl -fsSL https://raw.githubusercontent.com/talfri1/copilot-skills/main/skills/prompt-audit/SKILL.md \
   -o .github/skills/prompt-audit/SKILL.md
 ```
-Then invoke `/prompt-audit`, `/copilot-doctor`, `/hooks-setup`, `/control-session`, or `/simplify` in Copilot Chat or Copilot CLI.
+Then invoke `/prompt-audit`, `/copilot-doctor`, `/hooks-setup`, `/control-session`, `/eval-builder`, or `/simplify` in Copilot Chat or Copilot CLI.
 
 ### Option 3: Legacy VS Code Local harness (`.prompt.md`)
 If your team still uses `.github/prompts/*.prompt.md`, copy the desired `SKILL.md` into `.github/prompts/<name>.prompt.md` and replace `disable-model-invocation: true` with `agent: agent`.
@@ -57,6 +58,9 @@ copilot-skills/
 │   ├── copilot-doctor/SKILL.md
 │   ├── hooks-setup/SKILL.md
 │   ├── simplify/SKILL.md
+│   ├── eval-builder/
+│   │   ├── SKILL.md
+│   │   └── scripts/              # eval-builder.py (miner, scorer, holdout, stats)
 │   └── control-session/
 │       ├── SKILL.md
 │       ├── assets/agents/        # Control Session, Ship Worker, Scout Worker
@@ -70,7 +74,8 @@ copilot-skills/
 │   ├── cases/                    # Precision & recall rubrics
 │   └── README.md
 ├── tests/
-│   └── test_control_session.py
+│   ├── test_control_session.py
+│   └── test_eval_builder.py
 ├── scripts/
 │   └── validate-skills.py
 └── README.md
