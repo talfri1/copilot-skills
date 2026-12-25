@@ -462,6 +462,246 @@ class TestEvalBuilderCLI(unittest.TestCase):
         self.assertEqual(res["scores"]["classifier"]["wrong"][0]["predicted"], "high")
         self.assertEqual(res["scores"]["classifier"]["wrong"][0]["expected"], "low")
 
+    def test_checkout_snapshot_bare_and_clean_git_are_spoiler_free(self) -> None:
+        run_cli(["init"], cwd=self.repo)
+        run_cli(
+            [
+                "add-case",
+                "--id",
+                "pr-101",
+                "--kind",
+                "bug",
+                "--base-sha",
+                self.shas["init"],
+                "--head-sha",
+                self.shas["bug"],
+                "--fix-sha",
+                self.shas["fix"],
+                "--title",
+                "Add delete_order endpoint",
+                "--finding",
+                "src/orders.py::Missing ownership check",
+            ],
+            cwd=self.repo,
+        )
+
+        # Bare archive snapshot: no .git directory, no future fix code, no findings in meta.json
+        bare_dir = Path(self._tmp.name) / "snap-bare"
+        bare_res = run_cli(["checkout-snapshot", "pr-101", "--out-dir", str(bare_dir)], cwd=self.repo)
+        self.assertEqual(bare_res.returncode, 0, bare_res.stderr)
+        bare_info = json.loads(bare_res.stdout)
+        repo_dir = Path(bare_info["repo_dir"])
+        self.assertFalse((repo_dir / ".git").exists())
+        orders_txt = (repo_dir / "src" / "orders.py").read_text(encoding="utf-8")
+        self.assertIn("def delete_order", orders_txt)
+        self.assertNotIn("PermissionError", orders_txt)
+        meta = json.loads(Path(bare_info["meta_path"]).read_text(encoding="utf-8"))
+        self.assertNotIn("findings", meta)
+        self.assertNotIn("fix_sha", meta)
+
+        # Sanitized 2-commit git repo: git diff HEAD~1..HEAD works, zero future history
+        git_dir = Path(self._tmp.name) / "snap-git"
+        git_res = run_cli(
+            ["checkout-snapshot", "pr-101", "--out-dir", str(git_dir), "--init-clean-git"],
+            cwd=self.repo,
+        )
+        self.assertEqual(git_res.returncode, 0, git_res.stderr)
+        snap_repo = Path(json.loads(git_res.stdout)["repo_dir"])
+        log_lines = git(["log", "--oneline"], snap_repo).splitlines()
+        self.assertEqual(len(log_lines), 2)
+        self.assertNotIn("Fix missing ownership", "\n".join(log_lines))
+        snap_diff = git(["diff", "HEAD~1..HEAD"], snap_repo)
+        self.assertIn("def delete_order", snap_diff)
+        self.assertNotIn("PermissionError", snap_diff)
+
+    def test_normalize_results_all_formats(self) -> None:
+        # 1. SARIF 2.1.0 (auto-detected)
+        sarif_doc = {
+            "version": "2.1.0",
+            "runs": [
+                {
+                    "tool": {"driver": {"name": "semgrep", "rules": []}},
+                    "results": [
+                        {
+                            "ruleId": "authz.missing-owner-check",
+                            "level": "error",
+                            "message": {"text": "delete_order deletes without checking owner_id"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": "src/orders.py"},
+                                        "region": {"startLine": 8},
+                                    }
+                                }
+                            ],
+                        },
+                        {
+                            "ruleId": "style.docstring",
+                            "level": "note",
+                            "message": {"text": "Add docstring"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": "src/orders.py"},
+                                        "region": {"startLine": 7},
+                                    }
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        s_res = run_cli(
+            ["normalize-results", "--case-id", "pr-101", "--trial", "1", "--input", "-"],
+            cwd=self.repo,
+            stdin_text=json.dumps(sarif_doc),
+        )
+        self.assertEqual(s_res.returncode, 0, s_res.stderr)
+        s_out = json.loads(s_res.stdout)
+        self.assertEqual(s_out["detected_format"], "sarif")
+        self.assertEqual(s_out["comments"][0]["severity"], "important")
+        self.assertEqual(s_out["comments"][0]["file"], "src/orders.py")
+        self.assertEqual(s_out["comments"][0]["line"], 8)
+        self.assertEqual(s_out["comments"][1]["severity"], "info")
+
+        # 2. GitHub PR review comments JSON (auto-detected)
+        gh_pr_comments = [
+            {"path": "src/orders.py", "line": 8, "body": "🔴 Important: Missing ownership check before delete"},
+            {"path": "src/orders.py", "line": 10, "body": "Nit: rename `user_id` to `caller_id`"},
+        ]
+        g_res = run_cli(
+            ["normalize-results", "--case-id", "pr-101", "--input", "-"],
+            cwd=self.repo,
+            stdin_text=json.dumps(gh_pr_comments),
+        )
+        self.assertEqual(g_res.returncode, 0, g_res.stderr)
+        g_out = json.loads(g_res.stdout)
+        self.assertEqual(g_out["detected_format"], "gh-pr")
+        self.assertEqual(g_out["comments"][0]["severity"], "important")
+        self.assertEqual(g_out["comments"][1]["severity"], "nit")
+
+        # 3. Generic JSON with P0 / P2 priority labels
+        generic_json = {
+            "findings": [
+                {"path": "src/orders.py", "start_line": 8, "priority": "P0", "message": "Auth bypass on delete"},
+                {"path": "src/orders.py", "start_line": 9, "priority": "P2", "message": "Minor style issue"},
+            ]
+        }
+        j_res = run_cli(
+            ["normalize-results", "--case-id", "pr-101", "--input", "-"],
+            cwd=self.repo,
+            stdin_text=json.dumps(generic_json),
+        )
+        self.assertEqual(j_res.returncode, 0, j_res.stderr)
+        j_out = json.loads(j_res.stdout)
+        self.assertEqual(j_out["detected_format"], "json")
+        self.assertEqual(j_out["comments"][0]["severity"], "important")
+        self.assertEqual(j_out["comments"][0]["raw_severity"], "P0")
+        self.assertEqual(j_out["comments"][1]["severity"], "nit")
+
+        # 4. Pasted Markdown review output (auto-detected)
+        md_review = (
+            "## Review Findings\n"
+            "- [High] `src/orders.py:8`: Missing ownership verification before db.delete\n"
+            "- Nit: `src/orders.py:11`: Consider sorting orders\n"
+        )
+        m_res = run_cli(
+            ["normalize-results", "--case-id", "pr-101", "--input", "-"],
+            cwd=self.repo,
+            stdin_text=md_review,
+        )
+        self.assertEqual(m_res.returncode, 0, m_res.stderr)
+        m_out = json.loads(m_res.stdout)
+        self.assertEqual(m_out["detected_format"], "markdown")
+        self.assertEqual(len(m_out["comments"]), 2)
+        self.assertEqual(m_out["comments"][0]["severity"], "important")
+        self.assertEqual(m_out["comments"][0]["file"], "src/orders.py")
+        self.assertEqual(m_out["comments"][0]["line"], 8)
+        self.assertEqual(m_out["comments"][1]["severity"], "nit")
+
+    def test_cross_harness_single_shot_and_watch_paths(self) -> None:
+        # Create a custom review agent file to watch
+        agent_dir = self.repo / ".github" / "agents"
+        agent_dir.mkdir(parents=True)
+        agent_file = agent_dir / "reviewer.agent.md"
+        agent_file.write_text("# Reviewer v1\n", encoding="utf-8")
+
+        init_res = run_cli(["init", "--watch", ".github/agents/*.agent.md"], cwd=self.repo)
+        self.assertEqual(init_res.returncode, 0, init_res.stderr)
+        run_cli(
+            [
+                "add-case",
+                "--id",
+                "pr-101",
+                "--kind",
+                "bug",
+                "--base-sha",
+                self.shas["init"],
+                "--head-sha",
+                self.shas["bug"],
+                "--finding",
+                "src/orders.py::Missing ownership check",
+            ],
+            cwd=self.repo,
+        )
+        run_cli(
+            [
+                "add-case",
+                "--id",
+                "pr-102",
+                "--kind",
+                "healthy",
+                "--base-sha",
+                self.shas["bug"],
+                "--head-sha",
+                self.shas["healthy"],
+            ],
+            cwd=self.repo,
+        )
+
+        # Single-shot run from Harness A (omitting --model and --trials, using raw "P1" severity)
+        trials_a = [
+            {"case_id": "pr-101", "trial": 1, "comments": [{"file": "src/orders.py", "line": 8, "severity": "P2", "summary": "Maybe check auth", "matched_finding_ids": ["f1"]}]},
+            {"case_id": "pr-102", "trial": 1, "comments": [{"file": "src/orders.py", "line": 10, "severity": "low", "summary": "Style nit"}]},
+        ]
+        run_a = json.loads(
+            run_cli(
+                ["record-run", "--label", "harness-a", "--harness", "static-bot", "--run-id", "run-a", "--input", "-"],
+                cwd=self.repo,
+                stdin_text=json.dumps(trials_a),
+            ).stdout
+        )
+        self.assertEqual(run_a["harness"], "static-bot")
+        self.assertEqual(run_a["trials_per_case"], 1)
+        self.assertEqual(run_a["scores"]["recall"]["caught"], 0)
+
+        # Update watched custom agent and record Harness B using "critical" severity -> normalized to important
+        agent_file.write_text("# Reviewer v2\nCheck tenant ownership.\n", encoding="utf-8")
+        trials_b = [
+            {"case_id": "pr-101", "trial": 1, "comments": [{"file": "src/orders.py", "line": 8, "severity": "critical", "summary": "Missing ownership check", "matched_finding_ids": ["f1"]}]},
+            {"case_id": "pr-102", "trial": 1, "comments": []},
+        ]
+        run_b = json.loads(
+            run_cli(
+                ["record-run", "--label", "harness-b", "--harness", "multi-agent-reviewer", "--model", "claude-opus-5-6", "--run-id", "run-b", "--input", "-"],
+                cwd=self.repo,
+                stdin_text=json.dumps(trials_b),
+            ).stdout
+        )
+        self.assertEqual(run_b["harness"], "multi-agent-reviewer")
+        self.assertEqual(run_b["scores"]["recall"]["caught"], 1)
+
+        cmp_res = json.loads(run_cli(["compare", "run-a", "run-b"], cwd=self.repo).stdout)
+        self.assertTrue(cmp_res["harness_changed"])
+        self.assertTrue(cmp_res["watched_files_changed"])
+        self.assertEqual(cmp_res["baseline_harness"], "static-bot")
+        self.assertEqual(cmp_res["candidate_harness"], "multi-agent-reviewer")
+        self.assertTrue(any("Cross-harness comparison" in n for n in cmp_res["notes"]))
+        # Cross-harness comparison should NOT emit a spurious model-drift warning
+        self.assertFalse(any("Model changed" in w for w in cmp_res["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()
+

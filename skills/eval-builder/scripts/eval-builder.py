@@ -15,11 +15,15 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import io
 import json
 import math
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +45,68 @@ REVIEW_INSTRUCTION_GLOBS = (
     "AGENTS.md",
     "CLAUDE.md",
 )
+
+DEFAULT_IMPORTANT_SEVERITIES = frozenset(
+    {"important", "critical", "high", "blocker", "error", "p0", "p1", "must-fix", "major", "severe"}
+)
+DEFAULT_INFO_SEVERITIES = frozenset({"info", "note", "informational", "fyi"})
+
+TEXT_IMPORTANT_RE = re.compile(
+    r"(?:🔴|\[(?:important|critical|high|blocker|error|p0|p1|severe|major)\]"
+    r"|\*{0,2}\b(?:important|critical|high|blocker|p0|p1|must[- ]fix)\b\*{0,2}\s*[:\-])",
+    re.IGNORECASE,
+)
+TEXT_NIT_RE = re.compile(
+    r"(?:🟡|🟢|\[(?:nit|minor|low|suggestion|style|p2|p3|p4|cosmetic)\]"
+    r"|\*{0,2}\b(?:nit|nitpick|minor|low|suggestion|style|p2|p3|consider)\b\*{0,2}\s*[:\-])",
+    re.IGNORECASE,
+)
+TEXT_INFO_RE = re.compile(
+    r"(?:🔵|ℹ️|\[(?:info|note|fyi)\]"
+    r"|\*{0,2}\b(?:info|note|fyi)\b\*{0,2}\s*[:\-])",
+    re.IGNORECASE,
+)
+FILE_LINE_RE = re.compile(
+    r"(?:`([^`\s]+?)(?::(\d+))?`|([A-Za-z0-9_./-]+\.[A-Za-z0-9_+-]+):(\d+))"
+)
+
+
+def parse_important_severities(csv_spec: str | None) -> frozenset[str]:
+    if not csv_spec:
+        return DEFAULT_IMPORTANT_SEVERITIES
+    tokens = {tok.strip().lower() for tok in csv_spec.split(",") if tok.strip()}
+    return frozenset(tokens) if tokens else DEFAULT_IMPORTANT_SEVERITIES
+
+
+def normalize_severity(
+    raw: Any,
+    important_set: frozenset[str] = DEFAULT_IMPORTANT_SEVERITIES,
+    default: str = "nit",
+) -> str:
+    if raw is None:
+        return default
+    cleaned = re.sub(r"[^a-z0-9-]+", "", str(raw).strip().lower())
+    if not cleaned:
+        return default
+    if cleaned in important_set:
+        return "important"
+    if cleaned in DEFAULT_INFO_SEVERITIES:
+        return "info"
+    return "nit"
+
+
+def infer_severity_from_text(
+    text: str,
+    important_set: frozenset[str] = DEFAULT_IMPORTANT_SEVERITIES,
+    default: str = "important",
+) -> tuple[str, str | None]:
+    if TEXT_IMPORTANT_RE.search(text):
+        return ("important" if "important" in important_set or any(k in important_set for k in ("critical", "high", "p0", "p1")) else default), "inferred:important"
+    if TEXT_NIT_RE.search(text):
+        return "nit", "inferred:nit"
+    if TEXT_INFO_RE.search(text):
+        return "info", "inferred:info"
+    return default, None
 
 
 def run_git(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -102,27 +168,51 @@ def extract_pr_number(subject: str) -> int | None:
     return None
 
 
-def compute_instructions_fingerprint(repo_root: Path) -> tuple[str, list[str]]:
-    """Hash active review instruction files so eval runs track rule changes."""
+def compute_instructions_fingerprint(
+    repo_root: Path, extra_globs: list[str] | None = None
+) -> tuple[str, list[str]]:
+    """Hash active review instruction and harness files so eval runs track any config/code change."""
+    patterns = list(REVIEW_INSTRUCTION_GLOBS)
+    if extra_globs:
+        for pat in extra_globs:
+            if pat and pat not in patterns:
+                patterns.append(pat)
+
     found: list[Path] = []
-    for pattern in REVIEW_INSTRUCTION_GLOBS:
-        if "*" in pattern:
-            found.extend(sorted(repo_root.glob(pattern)))
+    repo_resolved = repo_root.resolve()
+    for pattern in patterns:
+        if any(ch in pattern for ch in "*?["):
+            for match in sorted(repo_root.glob(pattern)):
+                if match.is_file():
+                    found.append(match)
         else:
-            candidate = repo_root / pattern
+            candidate = Path(pattern)
+            if not candidate.is_absolute():
+                candidate = repo_root / candidate
             if candidate.is_file():
                 found.append(candidate)
+            elif candidate.is_dir():
+                for child in sorted(candidate.rglob("*")):
+                    if child.is_file():
+                        found.append(child)
 
-    # Deduplicate and sort deterministically by repo-relative path
-    unique = sorted({p.resolve() for p in found}, key=lambda p: str(p.relative_to(repo_root.resolve())))
+    # Deduplicate and sort deterministically
+    unique_map: dict[str, Path] = {}
+    for p in found:
+        rp = p.resolve()
+        try:
+            key = rp.relative_to(repo_resolved).as_posix()
+        except ValueError:
+            key = rp.as_posix()
+        unique_map[key] = rp
+
     hasher = hashlib.sha256()
     rel_paths: list[str] = []
-    for p in unique:
-        rel = p.relative_to(repo_root.resolve()).as_posix()
-        rel_paths.append(rel)
-        hasher.update(rel.encode("utf-8"))
+    for key in sorted(unique_map):
+        rel_paths.append(key)
+        hasher.update(key.encode("utf-8"))
         hasher.update(b"\0")
-        hasher.update(p.read_bytes())
+        hasher.update(unique_map[key].read_bytes())
         hasher.update(b"\0")
     return hasher.hexdigest()[:16], rel_paths
 
@@ -444,7 +534,20 @@ def cmd_mine(args: argparse.Namespace, repo_root: Path) -> int:
 def cmd_init(args: argparse.Namespace, repo_root: Path) -> int:
     eval_dir = resolve_eval_dir(repo_root, args.eval_dir)
     path = dataset_path(eval_dir)
+    watch_paths = list(args.watch or [])
     if path.exists() and not args.force:
+        if watch_paths:
+            existing = load_dataset(eval_dir)
+            merged = list(dict.fromkeys(list(existing.get("watch_paths", [])) + watch_paths))
+            existing["watch_paths"] = merged
+            save_dataset(eval_dir, existing)
+            print(
+                json.dumps(
+                    {"ok": True, "already_exists": True, "eval_dir": str(eval_dir), "watch_paths": merged},
+                    indent=2,
+                )
+            )
+            return 0
         print(json.dumps({"ok": True, "already_exists": True, "eval_dir": str(eval_dir)}, indent=2))
         return 0
 
@@ -454,10 +557,11 @@ def cmd_init(args: argparse.Namespace, repo_root: Path) -> int:
         "holdout_threshold": HOLDOUT_THRESHOLD,
         "holdout_ratio": round(HOLDOUT_RATIO, 4),
         "holdout_active": False,
+        "watch_paths": watch_paths,
         "cases": [],
     }
     save_dataset(eval_dir, data)
-    print(json.dumps({"ok": True, "created": True, "eval_dir": str(eval_dir)}, indent=2))
+    print(json.dumps({"ok": True, "created": True, "eval_dir": str(eval_dir), "watch_paths": watch_paths}, indent=2))
     return 0
 
 
@@ -575,6 +679,348 @@ def cmd_export_diff(args: argparse.Namespace, repo_root: Path) -> int:
         "changed_lines": changed_lines,
         "truncated": truncated,
         "diff": diff_text,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def extract_git_archive_to_dir(repo_root: Path, sha: str, target_dir: Path) -> None:
+    """Safely extract `git archive <sha>` into target_dir with zero .git history."""
+    res = subprocess.run(
+        ["git", "archive", "--format=tar", sha],
+        cwd=str(repo_root),
+        capture_output=True,
+        check=True,
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_resolved = target_dir.resolve()
+    with tarfile.open(fileobj=io.BytesIO(res.stdout), mode="r:") as tf:
+        for member in tf.getmembers():
+            if member.name in ("pax_global_header", "./pax_global_header"):
+                continue
+            member_path = (target_dir / member.name).resolve()
+            try:
+                member_path.relative_to(target_resolved)
+            except ValueError as exc:
+                raise RuntimeError(f"Unsafe path in git archive: {member.name!r}") from exc
+            if member.issym() or member.islnk():
+                link_target = (member_path.parent / member.linkname).resolve()
+                try:
+                    link_target.relative_to(target_resolved)
+                except ValueError as exc:
+                    raise RuntimeError(f"Unsafe symlink in git archive: {member.name!r}") from exc
+            tf.extract(member, path=target_dir)
+
+
+def clear_dir_except_git(directory: Path) -> None:
+    for child in list(directory.iterdir()):
+        if child.name == ".git":
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+def cmd_checkout_snapshot(args: argparse.Namespace, repo_root: Path) -> int:
+    """Materialize a spoiler-free full-repo snapshot at head_sha for any agentic review harness.
+
+    Default mode writes `repo/` (no .git), `diff.patch`, and `meta.json` (no findings/fix_sha).
+    With `--init-clean-git`, `repo/` becomes a sanitized 2-commit git repo (`base -> head`)
+    with zero future commits or fix history so git-diff-based harnesses work without spoilers.
+    """
+    eval_dir = resolve_eval_dir(repo_root, args.eval_dir)
+    data = load_dataset(eval_dir)
+    case = next((c for c in data.get("cases", []) if c["id"] == args.case_id), None)
+    if not case:
+        raise RuntimeError(f"Unknown case_id: {args.case_id!r}")
+
+    base_sha = case["base_sha"]
+    head_sha = case["head_sha"]
+
+    if args.out_dir:
+        out_dir = Path(args.out_dir).resolve()
+        if out_dir.exists() and any(out_dir.iterdir()):
+            if not args.force:
+                raise RuntimeError(f"Output directory is not empty: {out_dir}. Pass --force to replace it.")
+            shutil.rmtree(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        safe_id = re.sub(r"[^a-zA-Z0-9._-]+", "-", case["id"]).strip("-") or "case"
+        out_dir = Path(tempfile.mkdtemp(prefix=f"eval-snapshot-{safe_id}-"))
+
+    repo_dir = out_dir / "repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.init_clean_git:
+        run_git(["init", "-b", "main"], cwd=repo_dir, check=True)
+        run_git(["config", "user.email", "eval-snapshot@example.invalid"], cwd=repo_dir, check=True)
+        run_git(["config", "user.name", "Eval Snapshot"], cwd=repo_dir, check=True)
+
+        extract_git_archive_to_dir(repo_root, base_sha, repo_dir)
+        run_git(["add", "-A"], cwd=repo_dir, check=True)
+        run_git(["commit", "--allow-empty", "-m", "Base snapshot"], cwd=repo_dir, check=True)
+
+        clear_dir_except_git(repo_dir)
+        extract_git_archive_to_dir(repo_root, head_sha, repo_dir)
+        run_git(["add", "-A"], cwd=repo_dir, check=True)
+        title = case.get("title") or "Candidate change"
+        run_git(["commit", "--allow-empty", "-m", str(title)], cwd=repo_dir, check=True)
+    else:
+        extract_git_archive_to_dir(repo_root, head_sha, repo_dir)
+
+    files, changed_lines = commit_diff_stats(repo_root, base_sha, head_sha)
+    diff_text = run_git(["diff", f"{base_sha}..{head_sha}"], cwd=repo_root, check=True).stdout
+    diff_path = out_dir / "diff.patch"
+    diff_path.write_text(diff_text, encoding="utf-8")
+
+    meta = {
+        "case_id": case["id"],
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "pr_number": case.get("pr_number"),
+        "title": case.get("title"),
+        "files": files,
+        "changed_lines": changed_lines,
+        "clean_git_initialized": bool(args.init_clean_git),
+    }
+    meta_path = out_dir / "meta.json"
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "case_id": case["id"],
+                "snapshot_dir": str(out_dir),
+                "repo_dir": str(repo_dir),
+                "diff_path": str(diff_path),
+                "meta_path": str(meta_path),
+                "clean_git_initialized": bool(args.init_clean_git),
+                "files": files,
+                "changed_lines": changed_lines,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def normalize_comment_dict(
+    raw: dict[str, Any],
+    important_set: frozenset[str],
+    default_severity: str = "nit",
+) -> dict[str, Any]:
+    file_val = raw.get("file") or raw.get("path") or raw.get("filename") or ""
+    line_val = raw.get("line")
+    if line_val is None:
+        line_val = raw.get("start_line") or raw.get("original_line") or raw.get("line_number")
+    summary = (
+        raw.get("summary")
+        or raw.get("message")
+        or raw.get("body")
+        or raw.get("description")
+        or raw.get("title")
+        or ""
+    )
+    summary_str = str(summary).strip()
+
+    raw_sev = raw.get("severity")
+    if raw_sev is None:
+        raw_sev = raw.get("level") or raw.get("priority") or raw.get("rank")
+    if raw_sev is not None:
+        norm_sev = normalize_severity(raw_sev, important_set, default=default_severity)
+        raw_sev_str: str | None = str(raw_sev)
+    else:
+        norm_sev, raw_sev_str = infer_severity_from_text(summary_str, important_set, default=default_severity)
+
+    out: dict[str, Any] = {
+        "file": str(file_val),
+        "line": int(line_val) if isinstance(line_val, int) or (isinstance(line_val, str) and line_val.isdigit()) else None,
+        "severity": norm_sev,
+        "summary": summary_str,
+        "matched_finding_ids": list(raw.get("matched_finding_ids") or []),
+    }
+    if raw_sev_str and raw_sev_str.lower() != norm_sev:
+        out["raw_severity"] = raw_sev_str
+    if raw.get("labeled_real_bug"):
+        out["labeled_real_bug"] = True
+    if raw.get("rule_id"):
+        out["rule_id"] = str(raw["rule_id"])
+    return out
+
+
+def parse_sarif_comments(
+    data: dict[str, Any],
+    important_set: frozenset[str],
+) -> list[dict[str, Any]]:
+    comments: list[dict[str, Any]] = []
+    for run in data.get("runs", []):
+        rules_by_id: dict[str, dict[str, Any]] = {}
+        driver = (run.get("tool") or {}).get("driver") or {}
+        for rule in driver.get("rules") or []:
+            if rule.get("id"):
+                rules_by_id[rule["id"]] = rule
+        for res in run.get("results", []):
+            rule_id = res.get("ruleId") or ""
+            rule_meta = rules_by_id.get(rule_id, {})
+            level = res.get("level") or (rule_meta.get("defaultConfiguration") or {}).get("level") or "warning"
+            props = res.get("properties") or {}
+            raw_sev = props.get("severity") or level
+            msg = (res.get("message") or {}).get("text") or (res.get("message") or {}).get("markdown") or rule_id
+            locs = res.get("locations") or []
+            file_path = ""
+            line_num = None
+            if locs:
+                phys = (locs[0].get("physicalLocation") or {})
+                file_path = (phys.get("artifactLocation") or {}).get("uri") or ""
+                line_num = (phys.get("region") or {}).get("startLine")
+            comments.append(
+                normalize_comment_dict(
+                    {
+                        "file": file_path,
+                        "line": line_num,
+                        "severity": raw_sev,
+                        "summary": f"[{rule_id}] {msg}" if rule_id and rule_id not in str(msg) else str(msg),
+                        "rule_id": rule_id,
+                    },
+                    important_set=important_set,
+                    default_severity="nit",
+                )
+            )
+    return comments
+
+
+def parse_markdown_comments(
+    text: str,
+    important_set: frozenset[str],
+    default_severity: str = "important",
+) -> list[dict[str, Any]]:
+    comments: list[dict[str, Any]] = []
+    bullet_re = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$")
+    for line in text.splitlines():
+        m = bullet_re.match(line)
+        if not m:
+            continue
+        item_text = m.group(1).strip()
+        if not item_text:
+            continue
+        file_path = ""
+        line_num: int | None = None
+        fl = FILE_LINE_RE.search(item_text)
+        if fl:
+            file_path = fl.group(1) or fl.group(3) or ""
+            l_str = fl.group(2) or fl.group(4)
+            if l_str and l_str.isdigit():
+                line_num = int(l_str)
+        norm_sev, raw_sev = infer_severity_from_text(item_text, important_set, default=default_severity)
+        cm: dict[str, Any] = {
+            "file": file_path,
+            "line": line_num,
+            "severity": norm_sev,
+            "summary": item_text,
+            "matched_finding_ids": [],
+        }
+        if raw_sev:
+            cm["raw_severity"] = raw_sev
+        comments.append(cm)
+    return comments
+
+
+def parse_any_review_output(
+    raw_text: str,
+    fmt: str,
+    important_set: frozenset[str],
+    default_severity: str = "important",
+) -> tuple[str, list[dict[str, Any]]]:
+    """Parse SARIF, GitHub PR review JSON, generic review JSON, or Markdown into canonical comments."""
+    detected = fmt
+    parsed_json: Any = None
+    if fmt in ("auto", "json", "sarif", "gh-pr"):
+        try:
+            parsed_json = json.loads(raw_text)
+        except json.JSONDecodeError:
+            if fmt != "auto":
+                raise RuntimeError(f"Input is not valid JSON for --format={fmt}")
+            detected = "markdown"
+
+    if detected == "markdown":
+        return "markdown", parse_markdown_comments(raw_text, important_set, default_severity=default_severity)
+
+    if detected == "auto":
+        if isinstance(parsed_json, dict) and isinstance(parsed_json.get("runs"), list):
+            detected = "sarif"
+        elif (
+            isinstance(parsed_json, list)
+            and parsed_json
+            and isinstance(parsed_json[0], dict)
+            and "body" in parsed_json[0]
+            and ("path" in parsed_json[0] or "diff_hunk" in parsed_json[0])
+            and "severity" not in parsed_json[0]
+        ):
+            detected = "gh-pr"
+        else:
+            detected = "json"
+
+    if detected == "sarif":
+        if not isinstance(parsed_json, dict):
+            raise RuntimeError("SARIF input must be a JSON object with a 'runs' array.")
+        return "sarif", parse_sarif_comments(parsed_json, important_set)
+
+    if detected == "gh-pr":
+        items = parsed_json if isinstance(parsed_json, list) else parsed_json.get("comments", [])
+        comments = [
+            normalize_comment_dict(
+                {
+                    "file": it.get("path", ""),
+                    "line": it.get("line") or it.get("original_line"),
+                    "summary": str(it.get("body", "")).strip(),
+                },
+                important_set=important_set,
+                default_severity=default_severity,
+            )
+            for it in items
+            if isinstance(it, dict) and str(it.get("body", "")).strip()
+        ]
+        return "gh-pr", comments
+
+    # Generic JSON: list of comment dicts or dict holding comments/findings/issues/results
+    if isinstance(parsed_json, list):
+        raw_items = parsed_json
+    elif isinstance(parsed_json, dict):
+        raw_items = (
+            parsed_json.get("comments")
+            or parsed_json.get("findings")
+            or parsed_json.get("issues")
+            or parsed_json.get("results")
+            or []
+        )
+    else:
+        raise RuntimeError("JSON review input must be a list or an object containing comments/findings/issues/results.")
+
+    comments = [
+        normalize_comment_dict(it, important_set=important_set, default_severity=default_severity)
+        for it in raw_items
+        if isinstance(it, dict)
+    ]
+    return "json", comments
+
+
+def cmd_normalize_results(args: argparse.Namespace, repo_root: Path) -> int:
+    """Normalize any code review result (SARIF, GitHub PR JSON, generic JSON, Markdown) into a trial object."""
+    raw_text = sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
+    important_set = parse_important_severities(args.important_severities)
+    detected_fmt, comments = parse_any_review_output(
+        raw_text,
+        fmt=args.format,
+        important_set=important_set,
+        default_severity=args.default_severity,
+    )
+    payload = {
+        "case_id": args.case_id,
+        "trial": args.trial,
+        "detected_format": detected_fmt,
+        "comments": comments,
     }
     print(json.dumps(payload, indent=2))
     return 0
@@ -797,6 +1243,7 @@ def score_run_data(
     out: dict[str, Any] = {
         "run_id": run_data["run_id"],
         "label": run_data.get("label", ""),
+        "harness": run_data.get("harness", "default"),
         "model": run_data.get("model", ""),
         "trials_per_case": run_data.get("trials_per_case", 3),
         "instructions_hash": run_data.get("instructions_hash", ""),
@@ -856,26 +1303,57 @@ def cmd_record_run(args: argparse.Namespace, repo_root: Path) -> int:
     if not isinstance(trials, list):
         raise RuntimeError("Run input must be a JSON list of trials or an object with a 'trials' list.")
 
+    important_set = parse_important_severities(args.important_severities)
     known_ids = {c["id"] for c in dataset.get("cases", [])}
+    normalized_trials: list[dict[str, Any]] = []
+    trial_counts: dict[str, int] = {}
+
     for tr in trials:
-        if tr.get("case_id") not in known_ids:
-            raise RuntimeError(f"Trial references unknown case_id: {tr.get('case_id')!r}")
+        cid = tr.get("case_id")
+        if cid not in known_ids:
+            raise RuntimeError(f"Trial references unknown case_id: {cid!r}")
+        trial_counts[cid] = trial_counts.get(cid, 0) + 1
+        norm_tr: dict[str, Any] = {
+            "case_id": cid,
+            "trial": int(tr.get("trial", trial_counts[cid])),
+        }
+        if "predicted_label" in tr:
+            norm_tr["predicted_label"] = tr["predicted_label"]
+        if "comments" in tr or "findings" in tr or "issues" in tr:
+            raw_comments = tr.get("comments")
+            if raw_comments is None:
+                raw_comments = tr.get("findings") or tr.get("issues") or []
+            norm_tr["comments"] = [
+                normalize_comment_dict(cm, important_set=important_set, default_severity=args.default_severity)
+                for cm in raw_comments
+                if isinstance(cm, dict)
+            ]
+        elif "predicted_label" not in tr:
+            norm_tr["comments"] = []
+        normalized_trials.append(norm_tr)
+
+    inferred_trials = max(trial_counts.values()) if trial_counts else 1
+    trials_per_case = args.trials if args.trials is not None else inferred_trials
 
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
     slug = re.sub(r"[^a-z0-9-]+", "-", args.label.lower()).strip("-") or "run"
     run_id = args.run_id or f"{stamp}-{slug}"
-    inst_hash, inst_files = compute_instructions_fingerprint(repo_root)
+
+    watch_globs = list(dict.fromkeys(list(dataset.get("watch_paths", [])) + list(args.watch or [])))
+    inst_hash, inst_files = compute_instructions_fingerprint(repo_root, extra_globs=watch_globs)
 
     run_obj = {
         "run_id": run_id,
         "created_at": utc_now_iso(),
         "label": args.label,
-        "model": args.model,
-        "trials_per_case": args.trials,
+        "harness": args.harness or "default",
+        "model": args.model or "unspecified",
+        "trials_per_case": trials_per_case,
         "instructions_hash": inst_hash,
         "instructions_files": inst_files,
+        "watch_paths": watch_globs,
         "notes": args.notes or "",
-        "trials": trials,
+        "trials": normalized_trials,
     }
     runs_dir(eval_dir).mkdir(parents=True, exist_ok=True)
     out_path = runs_dir(eval_dir) / f"{run_id}.json"
@@ -1103,14 +1581,23 @@ def cmd_compare(args: argparse.Namespace, repo_root: Path) -> int:
     total_bug_cases = sum(1 for c in dataset.get("cases", []) if c.get("kind") == "bug")
     stat_sig = (mcnemar_p < 0.05) or (trial_mcnemar_p < 0.05) or (noise_sign_p < 0.05)
 
+    base_harness = base_run.get("harness", "default")
+    cand_harness = cand_run.get("harness", "default")
+    harness_changed = base_harness != cand_harness
+    model_changed = base_run.get("model") != cand_run.get("model")
+    watched_changed = base_run.get("instructions_hash") != cand_run.get("instructions_hash")
+
     warnings: list[str] = []
-    if base_run.get("model") != cand_run.get("model"):
+    notes: list[str] = []
+    if harness_changed:
+        notes.append(f"Cross-harness comparison ({base_harness!r} vs {cand_harness!r}).")
+    elif model_changed:
         warnings.append(
-            f"Model changed between runs ({base_run.get('model')!r} vs {cand_run.get('model')!r}); results may not be comparable."
+            f"Model changed between runs ({base_run.get('model')!r} vs {cand_run.get('model')!r}); results may not reflect instruction/harness changes alone."
         )
     if total_bug_cases < int(dataset.get("holdout_threshold", HOLDOUT_THRESHOLD)):
         warnings.append(
-            f"Dataset has {total_bug_cases} bug PR(s); grow to at least {HOLDOUT_THRESHOLD} bug PRs (and ~{HOLDOUT_THRESHOLD} healthy PRs) before trusting rule comparisons."
+            f"Dataset has {total_bug_cases} bug PR(s); grow to at least {HOLDOUT_THRESHOLD} bug PRs (and ~{HOLDOUT_THRESHOLD} healthy PRs) before trusting rule/harness comparisons."
         )
     if baseline_spread and not exceeds_baseline_spread:
         warnings.append("Observed delta does not exceed identical-run baseline spread.")
@@ -1137,8 +1624,15 @@ def cmd_compare(args: argparse.Namespace, repo_root: Path) -> int:
     report = {
         "baseline_run": base_run["run_id"],
         "candidate_run": cand_run["run_id"],
+        "baseline_harness": base_harness,
+        "candidate_harness": cand_harness,
+        "baseline_model": base_run.get("model", ""),
+        "candidate_model": cand_run.get("model", ""),
+        "harness_changed": harness_changed,
+        "model_changed": model_changed,
         "split": split_filter,
-        "instructions_changed": base_run.get("instructions_hash") != cand_run.get("instructions_hash"),
+        "instructions_changed": watched_changed,
+        "watched_files_changed": watched_changed,
         "recall": {
             "baseline": b_s["recall"],
             "candidate": c_s["recall"],
@@ -1161,6 +1655,7 @@ def cmd_compare(args: argparse.Namespace, repo_root: Path) -> int:
         "baseline_spread": baseline_spread,
         "more_than_chance": bool(stat_sig and exceeds_baseline_spread),
         "recommendation": recommendation,
+        "notes": notes,
         "warnings": warnings,
     }
     print(json.dumps(report, indent=2))
@@ -1169,10 +1664,10 @@ def cmd_compare(args: argparse.Namespace, repo_root: Path) -> int:
 
 def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
     eval_dir = resolve_eval_dir(repo_root, args.eval_dir)
-    inst_hash, inst_files = compute_instructions_fingerprint(repo_root)
     shallow = is_shallow_repo(repo_root)
 
     if not dataset_path(eval_dir).exists():
+        inst_hash, inst_files = compute_instructions_fingerprint(repo_root, extra_globs=args.watch)
         print(
             json.dumps(
                 {
@@ -1188,6 +1683,8 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
         return 0
 
     data = load_dataset(eval_dir)
+    watch_globs = list(dict.fromkeys(list(data.get("watch_paths", [])) + list(args.watch or [])))
+    inst_hash, inst_files = compute_instructions_fingerprint(repo_root, extra_globs=watch_globs)
     cases = data.get("cases", [])
     bug_cases = [c for c in cases if c.get("kind") == "bug"]
     healthy_cases = [c for c in cases if c.get("kind") == "healthy"]
@@ -1200,6 +1697,7 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
         "is_shallow_clone": shallow,
         "holdout_active": bool(data.get("holdout_active", False)),
         "holdout_threshold": int(data.get("holdout_threshold", HOLDOUT_THRESHOLD)),
+        "watch_paths": watch_globs,
         "counts": {
             "bug": len(bug_cases),
             "bug_tune": sum(1 for c in bug_cases if c.get("split", "tune") == "tune"),
@@ -1219,15 +1717,21 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Code review eval builder CLI")
+    p = argparse.ArgumentParser(description="Code review eval builder CLI (any review harness or result)")
     p.add_argument("--eval-dir", help="Eval directory (default: .github/code-review/eval)")
     sub = p.add_subparsers(dest="command", required=True)
 
     s_status = sub.add_parser("status", help="Show dataset counts, holdout state, and saved runs")
+    s_status.add_argument("--watch", action="append", help="Extra harness file/glob to include in fingerprint")
     s_status.set_defaults(func=cmd_status)
 
     s_init = sub.add_parser("init", help="Initialize eval directory and empty dataset.json")
     s_init.add_argument("--force", action="store_true", help="Overwrite existing dataset.json")
+    s_init.add_argument(
+        "--watch",
+        action="append",
+        help="Harness file/dir/glob to track across runs (e.g. .github/agents/*.agent.md)",
+    )
     s_init.set_defaults(func=cmd_init)
 
     s_mine = sub.add_parser("mine", help="Mine git history for bug-introducing and healthy commits/PRs")
@@ -1261,11 +1765,62 @@ def build_parser() -> argparse.ArgumentParser:
     s_diff.add_argument("--raw", action="store_true", help="Print raw unified diff instead of JSON")
     s_diff.set_defaults(func=cmd_export_diff)
 
-    s_rec = sub.add_parser("record-run", help="Save eval trial results and compute Recall & Noise")
-    s_rec.add_argument("--label", required=True, help="Run label (e.g. baseline-1, rule-auth-check)")
-    s_rec.add_argument("--model", required=True, help="Model used to run the reviews")
-    s_rec.add_argument("--trials", type=int, default=3, help="Trials per case (default: 3)")
+    s_snap = sub.add_parser(
+        "checkout-snapshot",
+        help="Materialize a spoiler-free full-repo snapshot at head_sha for any agentic review harness",
+    )
+    s_snap.add_argument("case_id", help="Case ID to snapshot")
+    s_snap.add_argument("--out-dir", help="Target directory (default: new temp directory)")
+    s_snap.add_argument(
+        "--init-clean-git",
+        action="store_true",
+        help="Create a sanitized 2-commit git repo (base -> head) with zero future history",
+    )
+    s_snap.add_argument("--force", action="store_true", help="Overwrite non-empty --out-dir")
+    s_snap.set_defaults(func=cmd_checkout_snapshot)
+
+    s_norm = sub.add_parser(
+        "normalize-results",
+        help="Convert any review output (SARIF, GitHub PR JSON, generic JSON, Markdown) into a canonical trial",
+    )
+    s_norm.add_argument("--case-id", required=True, help="Case ID this review belongs to")
+    s_norm.add_argument("--trial", type=int, default=1, help="Trial number (default: 1)")
+    s_norm.add_argument(
+        "--format",
+        choices=["auto", "json", "sarif", "gh-pr", "markdown"],
+        default="auto",
+        help="Input format (default: auto)",
+    )
+    s_norm.add_argument("--input", required=True, help="Input file path, or '-' for stdin")
+    s_norm.add_argument(
+        "--important-severities",
+        help="Comma-separated severity labels that count as Important (e.g. 'error,warning,p0,p1')",
+    )
+    s_norm.add_argument(
+        "--default-severity",
+        choices=["important", "nit", "info"],
+        default="important",
+        help="Fallback severity for unlabeled comments (default: important)",
+    )
+    s_norm.set_defaults(func=cmd_normalize_results)
+
+    s_rec = sub.add_parser("record-run", help="Save eval trial results from any harness and compute Recall & Noise")
+    s_rec.add_argument("--label", required=True, help="Run label (e.g. baseline-1, rule-auth-check, harness-v2)")
+    s_rec.add_argument("--harness", default="default", help="Name of the code review harness/tool being evaluated")
+    s_rec.add_argument("--model", default="unspecified", help="Model used (optional for non-LLM or hosted tools)")
+    s_rec.add_argument("--trials", type=int, help="Trials per case (default: inferred from input)")
     s_rec.add_argument("--input", required=True, help="Path to trials JSON file, or '-' for stdin")
+    s_rec.add_argument("--watch", action="append", help="Extra harness file/dir/glob to hash with this run")
+    s_rec.add_argument(
+        "--important-severities",
+        help="Comma-separated severity labels that count as Important",
+    )
+    s_rec.add_argument(
+        "--default-severity",
+        choices=["important", "nit", "info"],
+        default="nit",
+        help="Fallback severity if a comment omits severity (default: nit)",
+    )
     s_rec.add_argument("--run-id", help="Optional explicit run ID")
     s_rec.add_argument("--notes", help="Optional notes about the run")
     s_rec.set_defaults(func=cmd_record_run)
@@ -1292,7 +1847,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_lbl.add_argument("--summary", required=True, help="Comment summary or substring identifying the real bug")
     s_lbl.set_defaults(func=cmd_label_real_bug)
 
-    s_cmp = sub.add_parser("compare", help="Compare baseline and candidate eval runs")
+    s_cmp = sub.add_parser("compare", help="Compare baseline and candidate eval runs (rules, harnesses, or models)")
     s_cmp.add_argument("baseline_run", help="Baseline run ID")
     s_cmp.add_argument("candidate_run", help="Candidate run ID")
     s_cmp.add_argument("--split", choices=["all", "tune", "holdout"], default="all")
